@@ -2777,6 +2777,31 @@ def _agnes_request(url, payload=None, timeout=90):
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
+
+class AgnesQueueFullError(Exception):
+    """Agnes temporarily has no free video-generation slots."""
+
+
+def _agnes_create_video_with_retry(payload, chat_id, max_retries=3):
+    """Повторяет создание задачи, если Agnes отвечает video_queue_full (503)."""
+    delays = (20, 40, 60)
+    for attempt in range(max_retries + 1):
+        try:
+            return _agnes_request(AGNES_BASE_URL + "/v1/videos", payload, timeout=120)
+        except urllib.error.HTTPError as error:
+            details = error.read().decode("utf-8", errors="ignore")
+            is_full = error.code == 503 and "video_queue_full" in details.lower()
+            if not is_full:
+                raise
+            if attempt >= max_retries:
+                print("[AGNES] Queue remained full after", attempt + 1, "attempts")
+                raise AgnesQueueFullError("Очередь Agnes всё ещё заполнена после нескольких попыток.")
+            wait_seconds = delays[attempt]
+            print(f"[AGNES] Queue full; retry {attempt + 1}/{max_retries} in {wait_seconds}s")
+            if attempt == 0:
+                send_message(chat_id, "⏳ Очередь видео сейчас заполнена. VORTEX подождёт и автоматически повторит запрос.")
+            time.sleep(wait_seconds)
+
 def _prepare_agnes_frame(image_data):
     """Сжимает исходное фото и возвращает data URI для Agnes."""
     image = Image.open(io.BytesIO(image_data))
@@ -2818,7 +2843,7 @@ def _generate_agnes_video(chat_id, user_prompt, image_data=None):
         payload["first_frame"] = _prepare_agnes_frame(image_data)
 
     try:
-        created = _agnes_request(AGNES_BASE_URL + "/v1/videos", payload, timeout=120)
+        created = _agnes_create_video_with_retry(payload, chat_id, max_retries=3)
         video_id = created.get("video_id") or created.get("id") or created.get("task_id")
         if not video_id:
             raise RuntimeError("Agnes не вернула video_id: " + str(created)[:500])
@@ -2857,6 +2882,10 @@ def _generate_agnes_video(chat_id, user_prompt, image_data=None):
         count_request(chat_id)
         print("[AGNES] Video sent:", video_id, "bytes:", len(video_data))
         return True
+    except AgnesQueueFullError as error:
+        print("[AGNES] Queue retry limit reached:", str(error))
+        send_message(chat_id, "Не удалось дождаться свободного места в очереди Agnes. Попробуй запустить видео чуть позже.")
+        return False
     except urllib.error.HTTPError as error:
         details = error.read().decode("utf-8", errors="ignore")
         print("[AGNES] HTTP error:", error.code, details[:1000])
