@@ -27,6 +27,10 @@ GROQ_KEY = os.environ["GROQ_API_KEY"]
 CF_ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
 CF_API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "")
 
+AGNES_API_KEY = os.environ.get("AGNES_API_KEY", "").strip()
+AGNES_BASE_URL = os.environ.get("AGNES_BASE_URL", "https://apihub.agnes-ai.com").strip().rstrip("/")
+AGNES_VIDEO_MODEL = "agnes-video-2.5-flash"
+
 TG_API = f"https://api.telegram.org/bot{TOKEN}/"
 TG_FILE_API = f"https://api.telegram.org/file/bot{TOKEN}/"
 GROQ_API = "https://api.groq.com/openai/v1/chat/completions"
@@ -84,6 +88,8 @@ chat_histories = {}
 users = {}
 last_video_transcripts = {}
 long_term_memories = {}
+active_video_jobs = set()
+active_video_jobs_lock = threading.Lock()
 
 # =========================
 # RAILWAY PERSISTENT STORAGE
@@ -201,6 +207,38 @@ def send_photo(chat_id, image_data, caption=""):
     if not result.get("ok"):
         raise Exception(str(result))
 
+    return result
+
+
+def send_video(chat_id, video_data, caption=""):
+    """Отправляет MP4 в Telegram как обычное видео."""
+    boundary = "----VORTEX" + uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
+        f"{chat_id}\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="supports_streaming"\r\n\r\n'
+        'true\r\n'
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="caption"\r\n\r\n'
+        f"{caption}\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="video"; filename="vortex.mp4"\r\n'
+        "Content-Type: video/mp4\r\n\r\n"
+    ).encode() + video_data + f"\r\n--{boundary}--\r\n".encode()
+
+    req = urllib.request.Request(
+        TG_API + "sendVideo", data=body,
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "VORTEX-Bot/1.0"
+        }
+    )
+    with urllib.request.urlopen(req, timeout=180) as response:
+        result = json.loads(response.read())
+    if not result.get("ok"):
+        raise Exception(str(result))
     return result
 
 
@@ -2707,6 +2745,158 @@ def handle_weather_request(chat_id, text, is_voice=False):
         send_message(chat_id, answer)
 
 
+def is_video_request(text):
+    """Распознаёт просьбу создать ролик, не перехватывая обычный поиск видео."""
+    value = (text or "").lower().strip().replace("ё", "е")
+    patterns = (
+        r"\b(?:создай|сделай|сгенерируй|сними|снять|подготовь|хочу)\b.*\b(?:видео|ролик|клип)\b",
+        r"\b(?:видео|ролик|клип)\b.*\b(?:создай|сделай|сгенерируй|сними)\b",
+        r"\b(?:оживи|анимируй)\b.*\b(?:фото|фотографию|картинку|изображение|снимок|последнее)\b",
+        r"\bиз\s+(?:фото|фотографии|картинки|изображения)\b.*\b(?:видео|ролик|клип)\b",
+    )
+    return any(re.search(pattern, value) for pattern in patterns)
+
+def clean_video_prompt(text):
+    value = (text or "").strip()
+    value = re.sub(
+        r"(?i)^\s*(?:пожалуйста[, ]*)?(?:создай|сделай|сгенерируй|подготовь|сними|хочу)\s*(?:мне\s*)?(?:короткое\s*)?(?:видео|ролик|клип)?\s*[:,—-]?\s*",
+        "", value
+    )
+    value = re.sub(r"(?i)^\s*(?:оживи|анимируй)\s*(?:это\s*)?(?:фото|фотографию|картинку|изображение)?\s*[:,—-]?\s*", "", value)
+    return value.strip(" .,:;—-\n") or (text or "").strip()
+
+def _agnes_request(url, payload=None, timeout=90):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {AGNES_API_KEY}",
+        "User-Agent": "VORTEX-Bot/1.0"
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+def _prepare_agnes_frame(image_data):
+    """Сжимает исходное фото и возвращает data URI для Agnes."""
+    image = Image.open(io.BytesIO(image_data))
+    image.load()
+    image = ImageOps.exif_transpose(image).convert("RGB")
+    image.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=88, optimize=True)
+    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+
+def _generate_agnes_video(chat_id, user_prompt, image_data=None):
+    """Создаёт видео через Agnes Video 2.5 Flash и отправляет его в Telegram."""
+    if not AGNES_API_KEY:
+        send_message(chat_id, "Видео пока не подключено: добавь AGNES_API_KEY в Railway Variables.")
+        return False
+
+    prompt_request = (
+        "Переведи запрос пользователя в один подробный английский prompt для генерации видео. "
+        "Сохрани все важные объекты, действия, окружение и стиль. Добавь естественное движение камеры "
+        "и реалистичную физику. Не добавляй текст, титры, логотипы или водяные знаки. "
+        "Верни только prompt на английском, без пояснений. Запрос: " + user_prompt
+    )
+    try:
+        video_prompt = ask_ai(chat_id, prompt_request, max_tokens=500).strip().strip('"')
+    except Exception as error:
+        print("[AGNES] Prompt translation error:", repr(error))
+        video_prompt = user_prompt
+
+    payload = {
+        "model": AGNES_VIDEO_MODEL,
+        "prompt": video_prompt[:1800],
+        "mode": "img2video" if image_data else "text",
+        "seconds": "5",
+        "size": "720P",
+        "aspect_ratio": "9:16",
+        "n": 1
+    }
+    if image_data:
+        payload["first_frame"] = _prepare_agnes_frame(image_data)
+
+    try:
+        created = _agnes_request(AGNES_BASE_URL + "/v1/videos", payload, timeout=120)
+        video_id = created.get("video_id") or created.get("id") or created.get("task_id")
+        if not video_id:
+            raise RuntimeError("Agnes не вернула video_id: " + str(created)[:500])
+        print("[AGNES] Video task created:", video_id, "status:", created.get("status"))
+
+        result = created
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            status = str(result.get("status", "")).lower()
+            if status in ("completed", "complete", "succeeded", "success") and result.get("url"):
+                break
+            if status in ("failed", "error", "cancelled", "canceled"):
+                raise RuntimeError("Генерация не удалась: " + str(result.get("error") or result)[:500])
+            time.sleep(8)
+            poll_url = AGNES_BASE_URL + "/agnesapi?" + urlencode({
+                "video_id": video_id, "model_name": AGNES_VIDEO_MODEL
+            })
+            result = _agnes_request(poll_url, timeout=60)
+        else:
+            raise TimeoutError("Agnes не завершила генерацию за 15 минут")
+
+        video_url = result.get("url")
+        if not video_url:
+            raise RuntimeError("Agnes сообщила о завершении, но не вернула ссылку на MP4")
+
+        req = urllib.request.Request(video_url, headers={"User-Agent": "VORTEX-Bot/1.0"})
+        with urllib.request.urlopen(req, timeout=180) as response:
+            video_data = response.read()
+        if not video_data:
+            raise RuntimeError("Agnes вернула пустой видеофайл")
+        if len(video_data) > 49 * 1024 * 1024:
+            raise RuntimeError("Готовый ролик превышает лимит отправки Telegram Bot API")
+
+        send_video(chat_id, video_data, "🎬 Готово! Видео создано с помощью VORTEX.")
+        update_long_term_memory(chat_id, user_prompt, "VORTEX создал видео по запросу пользователя.", "video_generation")
+        count_request(chat_id)
+        print("[AGNES] Video sent:", video_id, "bytes:", len(video_data))
+        return True
+    except urllib.error.HTTPError as error:
+        details = error.read().decode("utf-8", errors="ignore")
+        print("[AGNES] HTTP error:", error.code, details[:1000])
+        if error.code in (402, 403):
+            message = "Agnes отклонила запрос. Проверь доступность модели и баланс/лимиты API-аккаунта."
+        elif error.code == 429:
+            message = "Сервис генерации перегружен или достигнут лимит. Попробуй немного позже."
+        elif error.code in (503, 502, 504):
+            message = "Очередь генерации видео сейчас перегружена. Попробуй ещё раз позже."
+        else:
+            message = f"Не получилось создать видео (ошибка Agnes {error.code}). Попробуй позже."
+        send_message(chat_id, message)
+        return False
+    except Exception as error:
+        print("[AGNES] Video generation error:", repr(error))
+        send_message(chat_id, "Не получилось создать видео. Попробуй изменить описание или повторить позже.")
+        return False
+
+def start_video_generation(chat_id, prompt, image_data=None):
+    """Запускает длительную генерацию в фоне, чтобы бот продолжал принимать сообщения."""
+    if not AGNES_API_KEY:
+        send_message(chat_id, "Видео пока не подключено: добавь AGNES_API_KEY в Railway Variables.")
+        return
+    with active_video_jobs_lock:
+        if chat_id in active_video_jobs:
+            send_message(chat_id, "Сэр, одно видео уже создаётся. Дождись результата и запускай следующее.")
+            return
+        active_video_jobs.add(chat_id)
+
+    def worker():
+        try:
+            _generate_agnes_video(chat_id, prompt, image_data)
+        finally:
+            with active_video_jobs_lock:
+                active_video_jobs.discard(chat_id)
+
+    send_message(chat_id, "🎬 Принял. Создаю видео, это может занять несколько минут.")
+    threading.Thread(target=worker, daemon=True, name=f"vortex-video-{chat_id}").start()
+
+
 def detect_intent(text):
     """Распознаёт намерение пользователя по обычной русской формулировке."""
     value = text.lower().strip().replace("ё", "е")
@@ -2714,6 +2904,9 @@ def detect_intent(text):
     weather_words = re.search(r"\b(?:погод\w*|температур\w*|дожд\w*|снег\w*|ветер\w*)\b", value)
     if weather_words:
         return "weather"
+
+    if is_video_request(value):
+        return "video"
 
     youtube_action = re.search(r"\b(?:найди|найти|поищи|поиск|покажи|включи|дай|дайте|скинь|пришли|отправь)\b", value)
     youtube_subject = re.search(r"\b(?:youtube|ютуб|канал\w*|ютубер\w*|блогер\w*|видео|ролик\w*|стрим\w*|трансляц\w*|эфир)\b", value)
@@ -2783,9 +2976,32 @@ def handle_message(message):
         handle_video_note(message)
         return
 
-    # Фото с подписью автоматически направляется в редактор.
+    # Фото можно оживить: если в подписи просят видео, отправляем его в Agnes.
     if message.get("photo"):
-        handle_photo_edit(message)
+        photos = message.get("photo", [])
+        if not photos:
+            send_message(chat_id, "Не удалось получить фотографию.")
+            return
+        selected_photo = max(photos, key=lambda item: item.get("width", 0) * item.get("height", 0))
+        caption = message.get("caption", "").strip()
+        try:
+            image_data = download_telegram_file(selected_photo["file_id"])
+            save_last_image(chat_id, image_data)
+        except Exception as error:
+            print("Photo download/save error:", repr(error))
+            send_message(chat_id, "Не получилось загрузить фото. Отправь его ещё раз.")
+            return
+        if caption and is_video_request(caption):
+            if not can_use_ai(chat_id):
+                return
+            prompt = clean_video_prompt(caption)
+            if not prompt or prompt.lower() in ("оживи", "сделай видео", "создай видео"):
+                prompt = "Animate the uploaded image with natural realistic movement, preserving the original subject and composition."
+            start_video_generation(chat_id, prompt, image_data)
+        elif caption:
+            handle_photo_edit(message)
+        else:
+            send_message(chat_id, "Фото сохранил. Если хочешь оживить его, напиши: «Оживи это фото, пусть человек улыбнётся и повернёт голову».")
         return
 
     text = message.get("text", "").strip()
@@ -2962,8 +3178,8 @@ def handle_message(message):
         return
     if text == "✨ Возможности":
         send_message(chat_id,
-            "Я умею создавать посты, придумывать идеи, отвечать на вопросы, искать каналы и видео на YouTube, "
-            "генерировать изображения, редактировать фотографии и создавать презентации PowerPoint. "
+            "Я умею общаться, создавать посты, придумывать идеи, искать на YouTube, генерировать изображения и видео, "
+            "оживлять фотографии, редактировать фото и создавать презентации PowerPoint. "
             "Просто напиши задачу обычными словами.")
         return
 
@@ -2982,6 +3198,25 @@ def handle_message(message):
     # запускать создание файла, поста, изображения или поиск ссылки.
     detected_intent = detect_intent(text)
     intent = detected_intent
+
+    if intent == "video":
+        prompt = clean_video_prompt(text)
+        last_image = load_last_image(chat_id)
+        wants_image_animation = bool(re.search(
+            r"(?i)(?:\b(?:оживи|анимируй|последнее\s+фото|это\s+фото)\b|"
+            r"\bиз\s+(?:этого\s+)?(?:фото|фотографии|картинки|изображения)\b|"
+            r"\bиз\s+него\s+видео\b)", text
+        ))
+        if wants_image_animation and not last_image:
+            send_message(chat_id, "Сначала отправь фотографию, а потом напиши, как её оживить.")
+            return
+        if not prompt or prompt.lower() in ("видео", "ролик", "клип", "создай видео", "сделай видео"):
+            send_message(chat_id, "Опиши, что должно происходить в видео. Например: «Создай видео, как чёрный Lamborghini едет по ночному Дубаю».")
+            return
+        if not can_use_ai(chat_id):
+            return
+        start_video_generation(chat_id, prompt, last_image if wants_image_animation else None)
+        return
 
     if intent == "weather":
         handle_weather_request(chat_id, text, is_voice=is_voice)
@@ -3126,6 +3361,7 @@ def main():
     print("Persistent storage directory:", DATA_DIR)
     print("YooMoney secret configured:", bool(YOOMONEY_SECRET))
     print("Public payment URL configured:", bool(PUBLIC_BASE_URL))
+    print("Agnes video API configured:", bool(AGNES_API_KEY), "model:", AGNES_VIDEO_MODEL)
     print("Users file:", USERS_FILE, "exists:", os.path.exists(USERS_FILE))
     print("History file:", HISTORY_FILE, "exists:", os.path.exists(HISTORY_FILE))
     print("Memory file:", MEMORY_FILE, "exists:", os.path.exists(MEMORY_FILE))
